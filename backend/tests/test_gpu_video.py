@@ -3,6 +3,9 @@ pipeline for each, what happens when the GPU fails ("GPU only" pauses, else
 the CPU stands in), and the frame reader that replaced cv2.VideoCapture."""
 
 import shutil
+import sys
+import threading
+import time
 import subprocess
 
 import numpy as np
@@ -167,4 +170,70 @@ def test_paused_reader_opens_nothing():
     gv.gpu_video._next_retry = 9e18
     r = gv.FrameReader("rtsp://cam/sub", fps=12)
     assert r.paused and not r.isOpened(timeout=0.1)
+    r.release()
+
+
+# A camera stream whose ffmpeg stays connected but stops handing over
+# pictures: one small picture, then nothing (the process stays alive).
+_STALLED_FFMPEG = (
+    "import sys, time\n"
+    "print('  Stream #0:0: Video: rawvideo (BGR[24] / 0x18524742), bgr24, 64x32, q=2-31', file=sys.stderr)\n"
+    "sys.stderr.flush()\n"
+    "sys.stdout.buffer.write(bytes(64 * 32 * 3)); sys.stdout.buffer.flush()\n"
+    "time.sleep(120)\n"
+)
+
+
+def _stalled_reader(monkeypatch):
+    real = subprocess.Popen
+    started = []
+
+    def fake(args, **kw):
+        p = real([sys.executable, "-c", _STALLED_FFMPEG], **kw)
+        started.append(p)
+        return p
+
+    monkeypatch.setattr(gv.subprocess, "Popen", fake)
+    r = gv.FrameReader("rtsps://user:secret@cam/sub", fps=8, info=gv.GpuInfo())
+    return r, started
+
+
+def test_a_stalled_camera_stream_is_killed_and_lets_go_of_the_camera(monkeypatch, caplog):
+    # The cause of cameras "going offline" on v1.1.0: each stall left its
+    # ffmpeg running, holding one of the camera's few connections for good.
+    monkeypatch.setattr(gv, "STALL_TIMEOUT", 1.0)
+    r, started = _stalled_reader(monkeypatch)
+    assert r.isOpened(timeout=10) and (r.width, r.height) == (64, 32)
+    ok, frame = r.read()
+    assert ok and frame.shape == (32, 64, 3)
+    t = time.monotonic()
+    ok, frame = r.read()
+    assert not ok and frame is None
+    assert time.monotonic() - t < 5
+    started[0].wait(timeout=5)
+    assert started[0].poll() is not None  # the process is gone, so is its connection
+    assert "secret" not in caplog.text and "No picture from rtsps://cam/sub" in caplog.text
+    r.release()
+
+
+def test_kill_unblocks_a_read_from_another_thread(monkeypatch):
+    r, started = _stalled_reader(monkeypatch)
+    r.stall_timeout = None  # only the kill can end this read
+    assert r.isOpened(timeout=10)
+    assert r.read()[0]
+    result = []
+    t = threading.Thread(target=lambda: result.append(r.read()))
+    t.start()
+    time.sleep(0.5)
+    assert t.is_alive()  # blocked on the silent stream
+    r.kill()
+    t.join(timeout=5)
+    assert not t.is_alive() and result[0][0] is False
+    started[0].wait(timeout=5)
+    r.release()
+
+
+def test_files_are_never_cut_short_by_the_stall_limit():
+    r = gv.FrameReader("/storage/1/a.mp4", fps=2, info=gv.GpuInfo())
+    assert r.stall_timeout is None
     r.release()

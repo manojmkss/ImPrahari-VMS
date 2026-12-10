@@ -294,9 +294,14 @@ class StreamViewer:
                     self._publish_live(frame)
         finally:
             slot["quit"] = True
-            # Normally returns within one frame interval; a reader stuck on a
-            # dead stream is left to finish (and release) on its own.
+            # Normally returns within one frame interval. A reader stuck on a
+            # stalled stream is unblocked by killing its ffmpeg: left alone,
+            # that ffmpeg would keep one of the camera's few connections for
+            # good, and after a few stalls the camera refuses us altogether.
             reader_thread.join(timeout=2)
+            if reader_thread.is_alive():
+                cap.kill()
+                reader_thread.join(timeout=5)
 
     def _publish_live(self, frame) -> None:
         h, w = frame.shape[:2]

@@ -6,6 +6,18 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-10
+
+### Fixed
+- Cameras going offline after some days, until the camera was rebooted. When
+  a camera's live stream stalled (connected, but no pictures), 1.1.0's new
+  decoder gave up on it and reconnected but left the stalled ffmpeg running,
+  still holding one of the camera's connections. After a few stalls the
+  camera had none left to give and refused the NVR. A stalled stream's
+  decoder is now stopped within 20 seconds, before the NVR reconnects, and a
+  full-screen (main stream) decoder is stopped as soon as nobody watches it.
+  Updating also clears any connections held by the old version.
+
 ## [1.1.0] - 2026-11-26
 
 Media processing on the GPU, by design. On a 4-core NVR with three 4MP

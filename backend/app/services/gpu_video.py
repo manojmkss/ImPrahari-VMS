@@ -30,6 +30,7 @@ import glob
 import logging
 import os
 import re
+import select
 import subprocess
 import tempfile
 import threading
@@ -44,6 +45,10 @@ PROBE_TIMEOUT = 20
 RETRY_SECONDS = 60.0
 FAILS_BEFORE_BROKEN = 3  # decoder failures in a row before the GPU counts as broken
 OPEN_TIMEOUT = 25.0  # a stream that hasn't started delivering in this long failed to open
+# A camera stream that has delivered no picture for this long is stuck:
+# its ffmpeg is killed, so it can't keep holding one of the camera's
+# connections (cameras allow only a few; a held one is never given back).
+STALL_TIMEOUT = 20.0
 
 # PCI vendor ids (sysfs) - for naming the GPU only; the probe decides.
 VENDORS = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA", "0x15ad": "VMware", "0x1af4": "virtio",
@@ -298,6 +303,11 @@ def looks_like_gpu_error(stderr: str) -> bool:
 
 # ── reading frames ──────────────────────────────────────────────────────────
 
+def _redact(url: str) -> str:
+    """A stream URL without its user name and password, for the log."""
+    return re.sub(r"//[^/@]*@", "//", url)
+
+
 _SIZE = re.compile(r"Stream #0:\d+.*?: Video: rawvideo.*?bgr24.*?, (\d{2,5})x(\d{2,5})")
 
 
@@ -315,6 +325,9 @@ class FrameReader:
                  start: float | None = None, duration: float | None = None, info: GpuInfo | None = None,
                  threads: int | None = None, codec: str | None = None):
         self.source = source
+        # Live streams only: a file never stalls the way a camera does, and
+        # a busy GPU may legitimately take a while over a long piece.
+        self.stall_timeout = STALL_TIMEOUT if source.startswith(("rtsp://", "rtsps://")) else None
         self.paused = False
         self.width = self.height = 0
         self.error = ""
@@ -344,7 +357,9 @@ class FrameReader:
         args += ["-map", "0:v:0", "-an", "-vf", frame_filter(self.info, fps, width, height),
                  "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
         try:
-            self._proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+            # Unbuffered: read() waits on the pipe itself, with a time limit.
+            self._proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                          stdin=subprocess.DEVNULL, bufsize=0)
         except OSError as exc:
             self.error = str(exc)
             self._ready.set()
@@ -387,25 +402,49 @@ class FrameReader:
         return True
 
     def read(self):
-        """(True, frame) or (False, None) at the end / on an error."""
-        if self._proc is None or not self.width:
+        """(True, frame) or (False, None) at the end / on an error. A live
+        stream that delivers no picture within `stall_timeout` is killed and
+        reads as the end - a stuck ffmpeg would otherwise block this read
+        for ever and keep its camera connection open."""
+        proc = self._proc
+        if proc is None or not self.width:
             return False, None
         n = self.width * self.height * 3
         buf = bytearray(n)
         view = memoryview(buf)
         got = 0
+        deadline = time.monotonic() + self.stall_timeout if self.stall_timeout else None
         try:
             while got < n:
-                k = self._proc.stdout.readinto(view[got:])
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                        logger.warning("No picture from %s for %ss - stopping its decoder",
+                                       _redact(self.source), int(self.stall_timeout))
+                        self.error = self.error or "stalled"
+                        self.kill()
+                        got = 0
+                        break
+                k = proc.stdout.readinto(view[got:])
                 if not k:
                     break
                 got += k
-        except (OSError, ValueError):
+        except (OSError, ValueError, AttributeError):
             got = 0
         if got < n:
             self._finished()
             return False, None
         return True, np.frombuffer(buf, np.uint8).reshape(self.height, self.width, 3)
+
+    def kill(self) -> None:
+        """Stop ffmpeg now, from any thread; a read blocked on it returns at
+        once. The reader still calls release() to tidy up."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
     def _finished(self) -> None:
         proc = self._proc

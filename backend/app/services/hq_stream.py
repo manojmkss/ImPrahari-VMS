@@ -49,6 +49,7 @@ class _HQDecoder:
         self._loop = loop
         self.refcount = 0
         self._stop = threading.Event()
+        self._cap: FrameReader | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self) -> None:
@@ -56,6 +57,9 @@ class _HQDecoder:
 
     def stop(self) -> None:
         self._stop.set()
+        cap = self._cap
+        if cap is not None:
+            cap.kill()  # a read waiting on the camera returns at once
         stream_stats.clear(self.camera_id, "main")
 
     def _run(self) -> None:
@@ -80,8 +84,12 @@ class _HQDecoder:
                     continue
                 backoff = 2
                 camera_gate.ok(self.camera_id)
-                self._decode_loop(cap)
-                cap.release()
+                self._cap = cap
+                try:
+                    self._decode_loop(cap)
+                finally:
+                    self._cap = None
+                    cap.release()
             except Exception:
                 logger.exception("HQ decoder error for camera %s", self.camera_id)
                 time.sleep(backoff)

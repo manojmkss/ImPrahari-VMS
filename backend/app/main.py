@@ -227,7 +227,7 @@ async def lifespan(app: FastAPI):
     await ptz_service.shutdown()
 
 
-app = FastAPI(title="ImPrahari VMS API", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="ImPrahari VMS API", version="1.1.1", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
